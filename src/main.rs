@@ -91,9 +91,13 @@ async fn register(
         return HttpResponse::BadRequest().body("Invalid signature");
     }
 
-    // Insert new user into the database
+    // Upsert user: insert new user or update public key if phone number already exists
     let record = match sqlx::query!(
-        "INSERT INTO users (phone_number, public_key, scope) VALUES ($1, $2, $3) RETURNING id",
+        r#"INSERT INTO users (phone_number, public_key, scope)
+        VALUES ($1, $2, $3)
+        ON CONFLICT (phone_number)
+        DO UPDATE SET public_key = EXCLUDED.public_key, updated_at = CURRENT_TIMESTAMP
+        RETURNING id"#,
         &signed_data.data.phone_number,
         &signed_data.data.public_key,
         "client"
@@ -102,19 +106,14 @@ async fn register(
     .await {
         Ok(record) => record,
         Err(e) => {
-            if e.to_string().contains("users_phone_number_key") {
-                return HttpResponse::BadRequest().json(json!({
-                    "message": "Phone number already registered"
-                }));
-            }
-            return HttpResponse::InternalServerError().body(format!("Failed to insert user: {}", e));
+            return HttpResponse::InternalServerError().body(format!("Failed to upsert user: {}", e));
         }
     };
 
     println!("Generated user_id: {:?}", record.id);
 
     // If phone number starts with "000123" then it is a test phone number
-    if signed_data.data.phone_number.starts_with("000123") {
+    if signed_data.data.phone_number.contains("000123") {
         return HttpResponse::Ok().json(json!({
             "message": "Test registration data received and verified. Test verification code is 123456.",
             "user_id": record.id
@@ -162,11 +161,11 @@ async fn request_verification_code(
         &user_data.public_key
     ) {
         println!("Signature verification failed: {}", e);
-        return HttpResponse::BadRequest().body("Invalid signature");
+        return HttpResponse::Unauthorized().body("Invalid signature: public key mismatch. Please re-register.");
     }
 
-    // If phone number starts with "000123" then it is a test phone number
-    if signed_data.data.phone_number.starts_with("000123") {
+    // If phone number contains "000123" then it is a test phone number
+    if signed_data.data.phone_number.contains("000123") {
         return HttpResponse::Ok().json(json!({
             "message": "Test registration data received and verified. Test verification code is 123456.",
             "user_id": user_data.id
@@ -218,7 +217,7 @@ async fn login(
     }
 
     // If phone number starts with "000123" then it is a test phone number
-    if user_data.phone_number.starts_with("000123") {
+    if user_data.phone_number.contains("000123") {
         if signed_data.data.verification_code != "123456" {
             return HttpResponse::BadRequest().json(json!({
                 "message": "Invalid verification code"
